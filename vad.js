@@ -114,9 +114,9 @@ export async function finishVadStream(streamId) {
   try {
     const uploaded = await uploadJsonFile(jsonPath);
     await removeLocalFile(jsonPath);
-    console.log('[Transcript] Final merged transcript:', JSON.stringify(mergedEntries));
+    console.log('[Transcript] Cloudinary link:', uploaded.url);
     sessions.delete(state.sessionKey);
-    return { entries: mergedEntries };
+    return { transcriptUrl: uploaded.url, entries: mergedEntries };
   } finally {
     streams.delete(streamId);
   }

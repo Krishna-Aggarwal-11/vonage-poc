@@ -1,7 +1,7 @@
 import { createVad } from '@fluidinference/fluidvad';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { writePcmWaveFile } from './audio-recorder.js';
 import { removeLocalFile, uploadAudioFile, uploadJsonFile } from './cloudinary-storage.js';
 import { transcribeAudioFile } from './openai-transcription.js';
@@ -10,14 +10,24 @@ const SAMPLE_RATE = 16_000;
 const PADDING_SECONDS = 0.15;
 const SILENCE_SECONDS = 1;
 const streams = new Map();
+const sessions = new Map();
 
 async function createStream(metadata) {
+  const sessionId = String(metadata?.sessionId || 'recording');
+  const sessionKey = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  let session = sessions.get(sessionKey);
+  if (!session) {
+    session = { startedAt: Date.now(), activeStreams: 0, entries: [] };
+    sessions.set(sessionKey, session);
+  }
+  session.activeStreams += 1;
   const vad = await createVad({
     threshold: 0.5,
     minSilenceDuration: SILENCE_SECONDS,
     speechPadding: PADDING_SECONDS,
     maxSpeechDuration: Infinity
   });
+  const startedAt = Date.now();
   const safeId = `${metadata?.userId || 'user'}-${metadata?.sessionId || 'recording'}`
     .replace(/[^a-zA-Z0-9_-]/g, '_');
   const userId = String(metadata?.userId || 'unknown-user').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -25,6 +35,10 @@ async function createStream(metadata) {
     vad,
     safeId,
     userId,
+    speaker: String(metadata?.userId || 'unknown-user'),
+    session,
+    sessionKey,
+    startedAt,
     chunks: [],
     totalSamples: 0,
     bufferStartSample: 0,
@@ -63,12 +77,12 @@ export async function handleIncomingAudioChunk(pcmChunk, metadata, streamId) {
   for (const event of state.vad.push(samples)) {
     if (event.isStart) {
       state.speechStart = Math.max(0, event.sampleIndex);
-      console.log(`[VAD] Speech started at ${event.timeSeconds.toFixed(2)}s`);
+      console.log(`[VAD] ${state.speaker} start ${event.timeSeconds.toFixed(2)}s`);
     } else if (state.speechStart !== null) {
       const endSample = Math.min(state.totalSamples, event.sampleIndex);
       await saveSegment(state, state.speechStart, endSample);
       state.speechStart = null;
-      console.log(`[VAD] Speech ended at ${event.timeSeconds.toFixed(2)}s`);
+      console.log(`[VAD] ${state.speaker} end ${event.timeSeconds.toFixed(2)}s`);
     }
   }
   if (state.speechStart === null) pruneAudio(state, Math.max(0, state.totalSamples - SAMPLE_RATE / 2));
@@ -86,15 +100,23 @@ export async function finishVadStream(streamId) {
   // Transcriptions run concurrently while audio keeps arriving. On socket
   // close, retain the job and finish only after every chunk settles.
   await Promise.allSettled(state.jobs);
+  state.session.activeStreams = Math.max(0, state.session.activeStreams - 1);
+  const isSessionComplete = state.session.activeStreams === 0;
+  if (!isSessionComplete) {
+    streams.delete(streamId);
+    return { entries: state.session.entries };
+  }
+  const mergedEntries = state.session.entries.sort((a, b) => a.startTime - b.startTime);
   const userDir = join(tmpdir(), 'transcripts', state.userId);
   await mkdir(userDir, { recursive: true });
   const jsonPath = join(userDir, `${state.safeId}-${Date.now()}-transcript.json`);
-  await writeFile(jsonPath, JSON.stringify(state.transcriptEntries, null, 2));
+  await writeFile(jsonPath, JSON.stringify(mergedEntries, null, 2));
   try {
     const uploaded = await uploadJsonFile(jsonPath);
     await removeLocalFile(jsonPath);
-    console.log('[Transcript] JSON file completed:', uploaded.url);
-    return { transcriptUrl: uploaded.url, entries: state.transcriptEntries };
+    console.log('[Transcript] Final merged transcript:', JSON.stringify(mergedEntries));
+    sessions.delete(state.sessionKey);
+    return { entries: mergedEntries };
   } finally {
     streams.delete(streamId);
   }
@@ -114,11 +136,13 @@ async function saveSegment(state, startSample, endSample) {
   const fileId = `${state.safeId}-segment-${String(state.segmentNumber).padStart(3, '0')}`;
   const path = await writePcmWaveFile(audio, fileId, state.userId);
   const entry = {
-    startTime: Number((startSample / SAMPLE_RATE).toFixed(3)),
-    endTime: Number((endSample / SAMPLE_RATE).toFixed(3)),
+    user: state.speaker,
+    startTime: Number((state.startedAt / 1000 - state.session.startedAt / 1000 + startSample / SAMPLE_RATE).toFixed(3)),
+    endTime: Number((state.startedAt / 1000 - state.session.startedAt / 1000 + endSample / SAMPLE_RATE).toFixed(3)),
     transcript: ''
   };
   state.transcriptEntries.push(entry);
+  state.session.entries.push(entry);
 
   // Start OpenAI and Cloudinary requests together. Do not block VAD or the
   // next incoming WebSocket chunk while either network request is running.
@@ -134,8 +158,7 @@ async function saveSegment(state, startSample, endSample) {
       console.error('[Transcript] Chunk transcription failed:', entry.transcriptionError);
     }
     if (upload.status === 'fulfilled') {
-      entry.audioUrl = upload.value.url;
-      console.log('[VAD] Uploaded segment:', upload.value.url);
+      console.log(`[Recording] ${state.speaker}: ${basename(path)}`);
     } else {
       entry.audioUploadError = upload.reason?.message || String(upload.reason);
       console.error('[VAD] Segment upload failed:', entry.audioUploadError);
@@ -147,7 +170,6 @@ async function saveSegment(state, startSample, endSample) {
   // Retain 150 ms before the next utterance for its configured speech padding.
   pruneAudio(state, Math.max(state.bufferStartSample, endSample - SAMPLE_RATE * PADDING_SECONDS));
   state.speechStart = null;
-  console.log(`[VAD] Segment ${state.segmentNumber} queued for transcription`);
   return entry;
 }
 

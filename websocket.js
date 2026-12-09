@@ -1,4 +1,5 @@
 import { WebSocketServer } from 'ws';
+import { basename } from 'node:path';
 import { finishVadStream, handleIncomingAudioChunk } from './vad.js';
 import { finishAudioRecording, handleIncomingAudioChunk as recordFullAudioChunk } from './audio-recorder.js';
 import { removeLocalFile, uploadAudioFile } from './cloudinary-storage.js';
@@ -33,7 +34,6 @@ export function setupAudioConnectorWebSocket(server) {
       if (finalizationPromise) return finalizationPromise;
       connectionEnded = true;
       finalizationPromise = writeQueue.then(async () => {
-        console.log(`[AudioConnector] Finalizing recording after ${reason}`);
         const [fullResult, vadResult] = await Promise.allSettled([
           finishAudioRecording(recordingId),
           finishVadStream(recordingId)
@@ -43,7 +43,7 @@ export function setupAudioConnectorWebSocket(server) {
           try {
             const uploaded = await uploadAudioFile(fullResult.value);
             await removeLocalFile(fullResult.value);
-            console.log('[AudioConnector] Full recording uploaded:', uploaded.url);
+            console.log(`[Recording] ${sessionMetadata?.userId || 'unknown-user'}: ${basename(fullResult.value)}`);
           } catch (err) {
             console.error('[AudioConnector] Failed to upload full recording:', err);
           }
@@ -51,9 +51,7 @@ export function setupAudioConnectorWebSocket(server) {
           console.error('[AudioConnector] Failed to finalize full recording:', fullResult.reason);
         }
 
-        if (vadResult.status === 'fulfilled' && vadResult.value?.transcriptUrl) {
-          console.log('[AudioConnector] Transcript JSON uploaded:', vadResult.value.transcriptUrl);
-        } else if (vadResult.status === 'rejected') {
+        if (vadResult.status === 'rejected') {
           console.error('[AudioConnector] Failed to finalize VAD transcripts:', vadResult.reason);
         }
       }).catch((err) => {

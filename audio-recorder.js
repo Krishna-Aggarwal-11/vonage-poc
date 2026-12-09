@@ -51,7 +51,7 @@ export async function finishAudioRecording(recordingId) {
 }
 
 function createPcmWaveRecording(sessionId, userId) {
-  const safeId = String(sessionId || 'recording').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const safeId = `${safeFolderName(userId)}-${String(sessionId || 'recording').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   const userDir = join(RECORDINGS_DIR, safeFolderName(userId));
   const path = join(userDir, `${safeId}-full-${Date.now()}.wav`);
   let dataBytes = 0;

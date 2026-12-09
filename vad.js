@@ -17,7 +17,9 @@ async function createStream(metadata) {
   const sessionKey = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_');
   let session = sessions.get(sessionKey);
   if (!session) {
-    session = { startedAt: Date.now(), activeStreams: 0, entries: [] };
+    // Anchor the shared timeline to the first audio actually received. VAD
+    // initialization can take an arbitrary amount of time before that point.
+    session = { startedAt: null, activeStreams: 0, entries: [] };
     sessions.set(sessionKey, session);
   }
   session.activeStreams += 1;
@@ -27,7 +29,6 @@ async function createStream(metadata) {
     speechPadding: PADDING_SECONDS,
     maxSpeechDuration: Infinity
   });
-  const startedAt = Date.now();
   const safeId = `${metadata?.userId || 'user'}-${metadata?.sessionId || 'recording'}`
     .replace(/[^a-zA-Z0-9_-]/g, '_');
   const userId = String(metadata?.userId || 'unknown-user').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -38,7 +39,7 @@ async function createStream(metadata) {
     speaker: String(metadata?.userId || 'unknown-user'),
     session,
     sessionKey,
-    startedAt,
+    startedAt: null,
     chunks: [],
     totalSamples: 0,
     bufferStartSample: 0,
@@ -65,6 +66,10 @@ export async function handleIncomingAudioChunk(pcmChunk, metadata, streamId) {
   const usableLength = pcm.length - (pcm.length % 2);
   if (!usableLength) return;
   const chunk = pcm.subarray(0, usableLength);
+  if (state.startedAt === null) {
+    state.startedAt = Date.now();
+    if (state.session.startedAt === null) state.session.startedAt = state.startedAt;
+  }
   state.chunks.push(chunk);
   state.totalSamples += usableLength / 2;
 
@@ -137,8 +142,8 @@ async function saveSegment(state, startSample, endSample) {
   const path = await writePcmWaveFile(audio, fileId, state.userId);
   const entry = {
     user: state.speaker,
-    startTime: Number((state.startedAt / 1000 - state.session.startedAt / 1000 + startSample / SAMPLE_RATE).toFixed(3)),
-    endTime: Number((state.startedAt / 1000 - state.session.startedAt / 1000 + endSample / SAMPLE_RATE).toFixed(3)),
+    startTime: Number(((state.startedAt - state.session.startedAt) / 1000 + startSample / SAMPLE_RATE).toFixed(3)),
+    endTime: Number(((state.startedAt - state.session.startedAt) / 1000 + endSample / SAMPLE_RATE).toFixed(3)),
     transcript: ''
   };
   state.transcriptEntries.push(entry);
